@@ -75,6 +75,7 @@ pub fn request_images(query: &str) -> reqwest::RequestBuilder {
                 ("async", "content"),
                 ("first", "1"),
                 ("count", "35"),
+                ("qft", "+filterui:imagesize-large"),
             ],
         )
         .unwrap(),

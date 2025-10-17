@@ -187,7 +187,12 @@ pub fn request_images(query: &str) -> reqwest::RequestBuilder {
     CLIENT.get(
         Url::parse_with_params(
             "https://www.google.com/search",
-            &[("q", query), ("udm", "2"), ("prmd", "ivsnmbtz")],
+            &[
+                ("q", query),
+                ("udm", "2"),
+                ("prmd", "ivsnmbtz"),
+                ("tbs", "isz:l"),
+            ],
         )
         .unwrap(),
     )
