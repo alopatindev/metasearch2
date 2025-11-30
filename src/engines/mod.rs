@@ -11,10 +11,10 @@ use std::{
 use eyre::bail;
 use futures::future::join_all;
 use maud::PreEscaped;
-use reqwest::{header::HeaderMap, RequestBuilder};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::mpsc;
 use tracing::{error, info};
+use wreq_util::Emulation;
 
 mod macros;
 mod ranking;
@@ -159,26 +159,46 @@ impl Display for SearchTab {
 
 pub enum RequestResponse {
     None,
-    Http(reqwest::RequestBuilder),
-    Instant(EngineResponse),
+    Http(Box<wreq::RequestBuilder>),
+    Instant(Box<EngineResponse>),
 }
-impl From<reqwest::RequestBuilder> for RequestResponse {
-    fn from(req: reqwest::RequestBuilder) -> Self {
-        Self::Http(req)
+impl From<wreq::RequestBuilder> for RequestResponse {
+    fn from(req: wreq::RequestBuilder) -> Self {
+        Self::Http(Box::new(req))
     }
 }
-impl From<EngineResponse> for RequestResponse {
-    fn from(res: EngineResponse) -> Self {
-        Self::Instant(res)
+
+trait IntoRequestResponseResult {
+    fn into_request_response_result(self) -> eyre::Result<RequestResponse>;
+}
+
+impl IntoRequestResponseResult for wreq::RequestBuilder {
+    fn into_request_response_result(self) -> eyre::Result<RequestResponse> {
+        Ok(RequestResponse::Http(Box::new(self)))
+    }
+}
+impl IntoRequestResponseResult for EngineResponse {
+    fn into_request_response_result(self) -> eyre::Result<RequestResponse> {
+        Ok(RequestResponse::Instant(Box::new(self)))
+    }
+}
+impl IntoRequestResponseResult for RequestResponse {
+    fn into_request_response_result(self) -> eyre::Result<RequestResponse> {
+        Ok(self)
+    }
+}
+impl IntoRequestResponseResult for eyre::Result<RequestResponse> {
+    fn into_request_response_result(self) -> eyre::Result<RequestResponse> {
+        self
     }
 }
 
 pub enum RequestAutocompleteResponse {
-    Http(Box<reqwest::RequestBuilder>),
+    Http(Box<wreq::RequestBuilder>),
     Instant(Vec<String>),
 }
-impl From<reqwest::RequestBuilder> for RequestAutocompleteResponse {
-    fn from(req: reqwest::RequestBuilder) -> Self {
+impl From<wreq::RequestBuilder> for RequestAutocompleteResponse {
+    fn from(req: wreq::RequestBuilder) -> Self {
         Self::Http(Box::new(req))
     }
 }
@@ -189,7 +209,7 @@ impl From<Vec<String>> for RequestAutocompleteResponse {
 }
 
 pub struct HttpResponse {
-    pub res: reqwest::Response,
+    pub res: wreq::Response,
     pub body: String,
     pub config: Arc<Config>,
 }
@@ -200,7 +220,7 @@ impl<'a> From<&'a HttpResponse> for &'a str {
     }
 }
 
-impl From<HttpResponse> for reqwest::Response {
+impl From<HttpResponse> for wreq::Response {
     fn from(res: HttpResponse) -> Self {
         res.res
     }
@@ -308,7 +328,7 @@ impl ProgressUpdate {
 }
 
 async fn make_request(
-    request: RequestBuilder,
+    request: wreq::RequestBuilder,
     engine: Engine,
     query: &SearchQuery,
     send_engine_progress_update: impl Fn(Engine, EngineProgressUpdate),
@@ -349,12 +369,19 @@ async fn make_requests(
         }
 
         requests.push(async move {
-            let request_response = engine.request(query);
+            let request_response = match engine.request(query).await {
+                Ok(r) => r,
+                Err(e) => {
+                    error!("request error for {engine}: {e}");
+                    send_engine_progress_update(engine, EngineProgressUpdate::Error(e.to_string()));
+                    return Err(e);
+                }
+            };
 
             let response = match request_response {
                 RequestResponse::Http(request) => {
                     let http_response =
-                        match make_request(request, engine, query, send_engine_progress_update)
+                        match make_request(*request, engine, query, send_engine_progress_update)
                             .await
                         {
                             Ok(http_response) => http_response,
@@ -383,7 +410,7 @@ async fn make_requests(
 
                     response
                 }
-                RequestResponse::Instant(response) => response,
+                RequestResponse::Instant(response) => *response,
                 RequestResponse::None => EngineResponse::new(),
             };
 
@@ -421,7 +448,7 @@ async fn make_requests(
                 continue;
             }
 
-            if let Some(request) = engine.postsearch_request(&response) {
+            if let Some(request) = engine.postsearch_request(&response).await {
                 postsearch_requests.push(async move {
                     let response = match request.send().await {
                         Ok(mut res) => {
@@ -494,7 +521,7 @@ async fn make_image_requests(
             let response = match request_response {
                 RequestResponse::Http(request) => {
                     let http_response =
-                        make_request(request, engine, query, send_engine_progress_update).await?;
+                        make_request(*request, engine, query, send_engine_progress_update).await?;
 
                     let response = match engine.parse_images_response(&http_response) {
                         Ok(response) => response,
@@ -612,17 +639,11 @@ pub async fn autocomplete(config: &Config, query: &str) -> eyre::Result<Vec<Stri
     ))
 }
 
-pub static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    reqwest::ClientBuilder::new()
+pub static CLIENT: LazyLock<wreq::Client> = LazyLock::new(|| {
+    wreq::ClientBuilder::new()
         .local_address(IpAddr::from_str("0.0.0.0").unwrap())
         // we pretend to be a normal browser so websites don't block us
-        // (since we're not entirely a bot, we're acting on behalf of the user)
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0")
-        .default_headers({
-            let mut headers = HeaderMap::new();
-            headers.insert("Accept-Language", "en-US,en;q=0.5".parse().unwrap());
-            headers
-        })
+        .emulation(Emulation::Firefox139)
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap()
